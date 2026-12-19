@@ -1,0 +1,38 @@
+name: asc-probe
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe ASC auth with both keys
+        env:
+          P8_A: ${{ secrets.ASC_P8_B64 }}
+          P8_B: ${{ secrets.ASC_PROFILE_P8_B64 }}
+        run: |
+          set -e
+          printf '%s' "$P8_A" | base64 -d > /tmp/a.p8
+          printf '%s' "$P8_B" | base64 -d > /tmp/b.p8
+          chmod 600 /tmp/a.p8 /tmp/b.p8
+          cat > probe.mjs <<'JS'
+          import { createSign } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+          const b64u = (b) => Buffer.from(b).toString('base64').replace(/=+$/g,'').replace(/\+/g,'-').replace(/\//g,'_');
+          function derToRaw(der){let o=2;if(der[1]&0x80)o=2+(der[1]&0x7f);const rd=(b,a)=>{let l=b[a+1],s=a+2;if(l&0x80){l=b[a+2];s=a+3;}let v=b.slice(s,s+l);while(v.length>1&&v[0]===0)v=v.slice(1);return v;};const r=rd(der,o);o+=2+(der[o+1]&0x80?der[o+1]&0x7f:der[o+1]);const s=rd(der,o);const pad=(x)=>Buffer.concat([Buffer.alloc(32-x.length),x]);return Buffer.concat([pad(r),pad(s)]);}
+          function mint(keyPath,kid,iss){const h={alg:'ES256',kid,typ:'JWT'};const n=Math.floor(Date.now()/1000);const p={iss,iat:n,exp:n+900,aud:'appstoreconnect-v1'};const inp=`${b64u(JSON.stringify(h))}.${b64u(JSON.stringify(p))}`;const sg=createSign('SHA256');sg.update(inp);return `${inp}.${b64u(derToRaw(sg.sign(readFileSync(keyPath))))}`;}
+          const ISS='db8b5c1f-a3bb-4f3d-ac42-8a17b2c30803';
+          const APPS=['6792145301','6800500255','6801551767','6791312702','6830904213'];
+          for (const [label,kp,kid] of [['A','/tmp/a.p8','34NTFN9229'],['B','/tmp/b.p8','63YHJ6L3P7']]) {
+            const t=mint(kp,kid,ISS);
+            const r=await fetch('https://api.appstoreconnect.apple.com/v1/apps?limit=1',{headers:{Authorization:'Bearer '+t}});
+            console.log(`KEY${label} kid=${kid} /v1/apps -> HTTP ${r.status}`);
+            if(r.status===200){const j=await r.json();console.log('  apps:',j.data.map(x=>x.id+':'+(x.attributes?.name||'')).join(' | '));}
+            for(const id of APPS){
+              const r2=await fetch(`https://api.appstoreconnect.apple.com/v1/apps/${id}/appStoreVersions?limit=3&fields[appStoreVersions]=versionString,appStoreState`,{headers:{Authorization:'Bearer '+t}});
+              let body='';
+              try{const j2=await r2.json();body=j2.data?j2.data.map(v=>`v${v.attributes.versionString}:${v.attributes.appStoreState}`).join(','):JSON.stringify(j2.errors);}catch(e){body='(unparsed)';}
+              console.log(`  app ${id} -> HTTP ${r2.status} ${body}`);
+            }
+          }
+          JS
+          node probe.mjs
